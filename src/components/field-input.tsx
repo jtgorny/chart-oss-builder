@@ -15,6 +15,12 @@ function normalizeInputValue(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
 
+function getComplexInputRows(value: string): number {
+  if (!value.trim()) return 2;
+  const lineCount = value.split("\n").length;
+  return Math.min(Math.max(lineCount + 1, 2), 4);
+}
+
 export function FieldInput({
   field,
   value,
@@ -81,12 +87,13 @@ export function FieldInput({
   }
 
   if (field.type === "array" || field.type === "object") {
+    const textValue = normalizeInputValue(currentValue);
     return (
       <>
         <textarea
           className="field-complex-input"
-          rows={4}
-          value={normalizeInputValue(currentValue)}
+          rows={getComplexInputRows(textValue)}
+          value={textValue}
           onChange={(event) => onValueChange(event.target.value)}
           placeholder='Use JSON/YAML compatible input, e.g. {"key":"value"}'
         />

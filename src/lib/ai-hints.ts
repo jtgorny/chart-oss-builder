@@ -1,3 +1,4 @@
+import { isCompatibleOverrideValue } from "@/lib/recommendations";
 import type { OverrideField } from "@/types";
 
 type ChartMeta = {
@@ -12,8 +13,40 @@ type AIHintResponse = {
     path: string;
     priority: number;
     reason: string;
+    exampleValue?: unknown;
+    alternatives?: unknown[];
   }>;
 };
+
+function areEqual(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function dedupeValues(values: unknown[]): unknown[] {
+  const seen = new Set<string>();
+  const output: unknown[] = [];
+
+  for (const value of values) {
+    const key = JSON.stringify(value);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    output.push(value);
+  }
+
+  return output;
+}
+
+function normalizeAlternativeValues(
+  field: OverrideField,
+  values: unknown[],
+  exampleValue: unknown
+): unknown[] | undefined {
+  const compatible = dedupeValues(
+    values.filter((value) => isCompatibleOverrideValue(field, value) && !areEqual(value, exampleValue))
+  ).slice(0, 3);
+
+  return compatible.length > 0 ? compatible : undefined;
+}
 
 function buildPrompt(fields: OverrideField[], chartMeta: ChartMeta): string {
   const fieldBlock = fields
@@ -21,17 +54,23 @@ function buildPrompt(fields: OverrideField[], chartMeta: ChartMeta): string {
       (field, index) =>
         `${index + 1}. path=${field.path}; category=${field.category}; type=${field.type}; label=${
           field.label
-        }; description=${field.description ?? ""}`
+        }; description=${field.description ?? ""}; default=${JSON.stringify(
+          field.defaultValue ?? null
+        )}; enum=${JSON.stringify(field.enumValues ?? [])}`
     )
     .join("\n");
 
   return [
     "You are ranking helm values override fields for operational usefulness.",
-    "Return only JSON with schema: {\"items\":[{\"path\":\"...\",\"priority\":1,\"reason\":\"...\"}]}",
+    "Return only JSON with schema:",
+    "{\"items\":[{\"path\":\"...\",\"priority\":1,\"reason\":\"...\",\"exampleValue\":...,\"alternatives\":[...]}]}",
     "Rules:",
     "- Select at most 20 fields from provided candidates only.",
     "- Prioritize production-impacting fields: networking, scaling, resources, security, image/version.",
     "- Keep reason concise (<= 100 chars).",
+    "- exampleValue is optional, but preferred when a concrete safe override is obvious.",
+    "- alternatives is optional and should contain at most 3 JSON values matching the field type.",
+    "- Do not suggest secrets, tokens, passwords, hostnames that imply ownership, or environment-specific IDs.",
     "",
     `Chart: ${chartMeta.chartName ?? "unknown"} / Repo: ${chartMeta.repoName ?? "unknown"}`,
     `Description: ${chartMeta.description ?? "n/a"}`,
@@ -54,7 +93,7 @@ function validateAndApplyHints(
   if (selected.length === 0) return fields;
 
   const rankedMap = new Map(selected.map((item, index) => [item.path, index]));
-  const hintMap = new Map(selected.map((item) => [item.path, item.reason]));
+  const itemMap = new Map(selected.map((item) => [item.path, item]));
 
   return [...fields]
     .sort((a, b) => {
@@ -67,10 +106,25 @@ function validateAndApplyHints(
       return b.score - a.score;
     })
     .slice(0, 30)
-    .map((field) => ({
-      ...field,
-      aiHint: hintMap.get(field.path) ?? field.aiHint
-    }));
+    .map((field) => {
+      const item = itemMap.get(field.path);
+      const exampleValue =
+        item && isCompatibleOverrideValue(field, item.exampleValue)
+          ? item.exampleValue
+          : field.exampleValue;
+      const aiAlternatives = Array.isArray(item?.alternatives) ? item.alternatives : [];
+
+      return {
+        ...field,
+        aiHint: item?.reason ?? field.aiHint,
+        exampleValue,
+        alternativeValues: normalizeAlternativeValues(
+          field,
+          [...aiAlternatives, ...(field.alternativeValues ?? [])],
+          exampleValue
+        )
+      };
+    });
 }
 
 export async function applyAIHints(input: {
@@ -85,19 +139,20 @@ export async function applyAIHints(input: {
     return { fields: input.fields, aiStatus: "fallback", aiNotice: "No fields available." };
   }
 
-  const apiKey = process.env.OPENAI_API_KEY;
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
   if (!apiKey) {
     return {
       fields: input.fields,
       aiStatus: "fallback",
-      aiNotice: "AI hints unavailable; using deterministic recommendations."
+      aiNotice: "AI hints unavailable (missing OPENAI_API_KEY); using deterministic recommendations."
     };
   }
 
   const model = process.env.OPENAI_MODEL ?? "gpt-4.1-mini";
   const candidates = input.fields.slice(0, 40);
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 6000);
+  const timeoutMs = 15_000;
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const response = await fetch("https://api.openai.com/v1/chat/completions", {
@@ -141,7 +196,7 @@ export async function applyAIHints(input: {
       return {
         fields: input.fields,
         aiStatus: "fallback",
-        aiNotice: "AI hints unavailable; using deterministic recommendations."
+        aiNotice: "AI hints unavailable (provider returned empty content); using deterministic recommendations."
       };
     }
 
@@ -150,7 +205,7 @@ export async function applyAIHints(input: {
       return {
         fields: input.fields,
         aiStatus: "fallback",
-        aiNotice: "AI hints unavailable; using deterministic recommendations."
+        aiNotice: "AI hints unavailable (provider returned invalid JSON shape); using deterministic recommendations."
       };
     }
 
@@ -160,7 +215,11 @@ export async function applyAIHints(input: {
     };
   } catch (error) {
     const message =
-      error instanceof Error ? error.message : "unknown error from AI provider";
+      error instanceof DOMException && error.name === "AbortError"
+        ? `request timed out after ${timeoutMs / 1000}s`
+        : error instanceof Error
+          ? error.message
+          : "unknown error from AI provider";
     return {
       fields: input.fields,
       aiStatus: "fallback",
@@ -170,4 +229,3 @@ export async function applyAIHints(input: {
     clearTimeout(timeout);
   }
 }
-

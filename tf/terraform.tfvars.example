@@ -1,0 +1,18 @@
+aws_region   = "us-east-1"
+project_name = "chart-override-builder"
+environment  = "dev"
+
+# Optional if you use AWS CLI profiles
+# aws_profile = "default"
+
+container_port = 3000
+task_cpu       = 512
+task_memory    = 1024
+desired_count  = 1
+image_tag      = "latest"
+
+# Recommended if you use AI hints
+container_environment = {
+  OPENAI_MODEL = "gpt-4.1-mini"
+  # OPENAI_API_KEY = "set-via-secrets-in-real-env"
+}

@@ -1,0 +1,13 @@
+aws_region        = "us-east-1"
+project_name      = "chart-override-builder"
+environment       = "dev"
+service_name      = "chart-override-builder"
+service_power     = "nano"
+service_scale     = 1
+ecr_repository_name = "chart-override-builder"
+image_tag         = "latest"
+
+container_environment = {
+  OPENAI_MODEL = "gpt-4.1-mini"
+  # OPENAI_API_KEY = "set-in-real-env"
+}

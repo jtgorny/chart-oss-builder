@@ -26,6 +26,8 @@ export type OverrideField = {
   required: boolean;
   enumValues?: string[];
   defaultValue?: unknown;
+  exampleValue?: unknown;
+  alternativeValues?: unknown[];
   score: number;
   category: FieldCategory;
   aiHint?: string;

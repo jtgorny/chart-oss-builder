@@ -1,4 +1,4 @@
-import { chooseDefaultChartVersion } from "@/lib/version-utils";
+import { chooseDefaultChartVersion, sortChartVersions } from "@/lib/version-utils";
 import { describe, expect, test } from "vitest";
 
 describe("chooseDefaultChartVersion", () => {
@@ -8,7 +8,7 @@ describe("chooseDefaultChartVersion", () => {
       "2.0.0-rc.1"
     );
 
-    expect(selected).toBe("1.10.0");
+    expect(selected).toBe("2.0.0-rc.1");
   });
 
   test("falls back to latest version when no stable version exists", () => {
@@ -20,8 +20,29 @@ describe("chooseDefaultChartVersion", () => {
     expect(selected).toBe("2.0.0-rc.1");
   });
 
-  test("falls back to first available version when latest is not present", () => {
-    const selected = chooseDefaultChartVersion(["dev-build-3", "dev-build-2"], "unknown");
-    expect(selected).toBe("dev-build-3");
+  test("falls back to semver sorting when latest is not present", () => {
+    const selected = chooseDefaultChartVersion(
+      ["1.2.0", "1.10.0", "1.9.9"],
+      "unknown"
+    );
+    expect(selected).toBe("1.10.0");
+  });
+
+  test("sorts semantic versions descending and keeps non-semver values last", () => {
+    const versions = sortChartVersions([
+      "dev-build-9",
+      "1.9.0",
+      "2.0.0-rc.1",
+      "2.0.0",
+      "1.10.0"
+    ]);
+
+    expect(versions).toEqual([
+      "2.0.0",
+      "2.0.0-rc.1",
+      "1.10.0",
+      "1.9.0",
+      "dev-build-9"
+    ]);
   });
 });

@@ -2,7 +2,7 @@
 
 import { FieldInput } from "@/components/field-input";
 import { flattenObjectToPathMap, pathMapToNestedObject } from "@/lib/path-utils";
-import { chooseDefaultChartVersion } from "@/lib/version-utils";
+import { chooseDefaultChartVersion, sortChartVersions } from "@/lib/version-utils";
 import {
   buildChangedSubset,
   deepMerge,
@@ -29,12 +29,44 @@ type SearchFilters = {
   hasSchema: boolean;
 };
 
+function slugifyReleaseName(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/-{2,}/g, "-") || "chart-release";
+}
+
 async function readJson<T>(response: Response): Promise<T> {
   if (!response.ok) {
     const body = (await response.json().catch(() => ({}))) as { error?: string };
     throw new Error(body.error ?? `Request failed: ${response.status}`);
   }
   return (await response.json()) as T;
+}
+
+function cloneSuggestedValue(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  try {
+    return structuredClone(value);
+  } catch {
+    return JSON.parse(JSON.stringify(value)) as unknown;
+  }
+}
+
+function isScalarValue(value: unknown): value is string | number | boolean | null {
+  return (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "boolean"
+  );
+}
+
+function formatInlineSuggestion(value: unknown): string {
+  if (typeof value === "string") return value;
+  return JSON.stringify(value);
 }
 
 export function MainApp(): React.JSX.Element {
@@ -76,11 +108,15 @@ export function MainApp(): React.JSX.Element {
   const [generateLoading, setGenerateLoading] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
   const [generated, setGenerated] = useState<GenerateValuesResponse | null>(null);
-  const [copyState, setCopyState] = useState<"none" | "overrides" | "merged">("none");
+  const [copyState, setCopyState] = useState<
+    "none" | "overrides" | "merged" | "repo" | "install"
+  >("none");
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
   const [chartsHeight, setChartsHeight] = useState<number | null>(null);
   const chartsCardRef = useRef<HTMLElement | null>(null);
   const optionsCardRef = useRef<HTMLDivElement | null>(null);
+  const detailsRequestIdRef = useRef(0);
+  const configRequestIdRef = useRef(0);
 
   const categoryDescriptions: Record<string, string> = {
     network: "Networking, service exposure, ports, ingress, and routing behavior.",
@@ -143,8 +179,12 @@ export function MainApp(): React.JSX.Element {
   }
 
   async function loadChartDetails(chart: ChartSummary): Promise<void> {
+    const requestId = detailsRequestIdRef.current + 1;
+    detailsRequestIdRef.current = requestId;
     setDetailsLoading(true);
     setDetailsError(null);
+    setChartDetails(null);
+    setSelectedVersion("");
     setConfigError(null);
     setChartConfig(null);
     setOverridesFlat({});
@@ -155,19 +195,26 @@ export function MainApp(): React.JSX.Element {
         `/api/charts/${encodeURIComponent(chart.repository.name)}/${encodeURIComponent(chart.name)}`
       );
       const body = await readJson<ChartDetailsResponse>(response);
+      if (detailsRequestIdRef.current !== requestId) return;
       setChartDetails(body);
-      setSelectedVersion(
-        chooseDefaultChartVersion(body.availableVersions, body.latestVersion)
+      const defaultVersion = chooseDefaultChartVersion(
+        body.availableVersions,
+        body.latestVersion
       );
+      setSelectedVersion(defaultVersion);
     } catch (error) {
+      if (detailsRequestIdRef.current !== requestId) return;
       const message = error instanceof Error ? error.message : "Unable to load chart details.";
       setDetailsError(message);
     } finally {
+      if (detailsRequestIdRef.current !== requestId) return;
       setDetailsLoading(false);
     }
   }
 
   async function loadChartConfig(chart: ChartSummary, version: string): Promise<void> {
+    const requestId = configRequestIdRef.current + 1;
+    configRequestIdRef.current = requestId;
     setConfigLoading(true);
     setConfigError(null);
     setGenerated(null);
@@ -179,9 +226,11 @@ export function MainApp(): React.JSX.Element {
         description: chart.description
       });
       const response = await fetch(
-        `/api/charts/${chart.packageId}/${encodeURIComponent(version)}/config?${params.toString()}`
+        `/api/charts/${chart.packageId}/${encodeURIComponent(version)}/config?${params.toString()}`,
+        { cache: "no-store" }
       );
       const body = await readJson<ChartConfigResponse>(response);
+      if (configRequestIdRef.current !== requestId) return;
       setChartConfig(body);
       if (body.version && body.version !== version) {
         setSelectedVersion(body.version);
@@ -191,11 +240,19 @@ export function MainApp(): React.JSX.Element {
       setRawError(null);
       setRawOverridesText("");
     } catch (error) {
+      if (configRequestIdRef.current !== requestId) return;
       const message = error instanceof Error ? error.message : "Unable to load chart config.";
       setConfigError(message);
     } finally {
+      if (configRequestIdRef.current !== requestId) return;
       setConfigLoading(false);
     }
+  }
+
+  function commitSelectedVersion(nextVersion: string): void {
+    const normalizedVersion = nextVersion.trim();
+    if (!normalizedVersion) return;
+    setSelectedVersion(normalizedVersion);
   }
 
   function updateFlatOverride(path: string, value: unknown): void {
@@ -318,18 +375,20 @@ export function MainApp(): React.JSX.Element {
     }
   }
 
-  async function copyYaml(
-    kind: "overrides" | "merged",
+  async function copyText(
+    kind: "overrides" | "merged" | "repo" | "install",
     content: string
   ): Promise<void> {
     try {
       await navigator.clipboard.writeText(content);
       setCopyState(kind);
-      setCopyNotice(
-        kind === "overrides"
-          ? "Overrides YAML copied to clipboard."
-          : "Merged YAML copied to clipboard."
-      );
+      const noticeMap = {
+        overrides: "Overrides YAML copied to clipboard.",
+        merged: "Merged YAML copied to clipboard.",
+        repo: "Helm repo add command copied to clipboard.",
+        install: "Helm install command copied to clipboard."
+      };
+      setCopyNotice(noticeMap[kind]);
       setTimeout(() => {
         setCopyState("none");
       }, 1800);
@@ -477,6 +536,36 @@ export function MainApp(): React.JSX.Element {
 
     return Array.from(linkMap.entries()).map(([label, url]) => ({ label, url }));
   }, [chartDetails, selectedChart]);
+
+  const sortedAvailableVersions = useMemo(() => {
+    if (!chartDetails) return [];
+    return sortChartVersions(chartDetails.availableVersions);
+  }, [chartDetails]);
+
+  const helmCommands = useMemo(() => {
+    if (!selectedChart || !chartDetails || !selectedVersion) {
+      return null;
+    }
+
+    const repositoryName = chartDetails.repository.name;
+    const repositoryUrl = chartDetails.repository.url;
+    const releaseName = slugifyReleaseName(selectedChart.name);
+    const repoAddCommand = `helm repo add ${repositoryName} ${repositoryUrl}`;
+    const inlineOverridesYaml = (generated?.overridesYaml || liveOverridesYaml).trimEnd();
+    const installCommand = [
+      `helm upgrade --install ${releaseName} ${repositoryName}/${selectedChart.name} \\`,
+      `  --version ${selectedVersion} \\`,
+      "  --values <(cat <<'YAML'",
+      inlineOverridesYaml,
+      "YAML",
+      "  )"
+    ].join("\n");
+
+    return {
+      repoAddCommand,
+      installCommand
+    };
+  }, [chartDetails, generated?.overridesYaml, liveOverridesYaml, selectedChart, selectedVersion]);
 
   return (
     <main>
@@ -643,16 +732,22 @@ export function MainApp(): React.JSX.Element {
                       <span>Version</span>
                       <select
                         value={selectedVersion}
-                        onChange={(event) => setSelectedVersion(event.target.value)}
+                        onChange={(event) => commitSelectedVersion(event.target.value)}
                       >
-                        {chartDetails.availableVersions.map((version) => (
+                        {sortedAvailableVersions.map((version) => (
                           <option key={version} value={version}>
                             {version}
                           </option>
                         ))}
                       </select>
                     </label>
-                    <span className="pill pill-centered">latest {chartDetails.latestVersion}</span>
+                    <button
+                      type="button"
+                      className="pill pill-centered latest-version-btn"
+                      onClick={() => commitSelectedVersion(chartDetails.latestVersion)}
+                    >
+                      latest {chartDetails.latestVersion}
+                    </button>
                   </div>
                 ) : null}
                 {selectedChartLinks.length > 0 ? (
@@ -669,14 +764,38 @@ export function MainApp(): React.JSX.Element {
                     ))}
                   </div>
                 ) : null}
+                {helmCommands ? (
+                  <div className="command-section">
+                    <div className="small muted">Helm Commands</div>
+                    <div className="command-block">
+                      <code>{helmCommands.repoAddCommand}</code>
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => void copyText("repo", helmCommands.repoAddCommand)}
+                      >
+                        {copyState === "repo" ? "Copied Repo Command" : "Copy Repo Command"}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
               </div>
             ) : (
               <div className="muted">Select a chart to begin.</div>
             )}
           </section>
 
-          <section className="workspace-grid">
-            <div ref={optionsCardRef} className="card card-fill options-card">
+          <section
+            className={`workspace-grid ${
+              editorMode === "yaml" ? "workspace-grid-yaml" : ""
+            }`}
+          >
+            <div
+              ref={optionsCardRef}
+              className={`card card-fill options-card ${
+                editorMode === "yaml" ? "options-card-yaml" : ""
+              }`}
+            >
               <h2>Override Options</h2>
               {configLoading ? <div className="status">Loading values/schema...</div> : null}
               {configError ? <div className="error">{configError}</div> : null}
@@ -765,6 +884,61 @@ export function MainApp(): React.JSX.Element {
                               error={fieldErrors[field.path]}
                               onValueChange={(value) => onFieldValueChange(field, value)}
                             />
+                            {field.exampleValue !== undefined ? (
+                              <div className="field-guidance">
+                                <div className="small muted">Suggested override</div>
+                                <div className="field-guidance-row">
+                                  {isScalarValue(field.exampleValue) ? (
+                                    <code className="field-guidance-inline">
+                                      {formatInlineSuggestion(field.exampleValue)}
+                                    </code>
+                                  ) : (
+                                    <pre className="field-guidance-block">
+                                      {dumpYaml(field.exampleValue).trim()}
+                                    </pre>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="secondary field-guidance-button"
+                                    onClick={() =>
+                                      onFieldValueChange(
+                                        field,
+                                        cloneSuggestedValue(field.exampleValue)
+                                      )
+                                    }
+                                  >
+                                    Use Example
+                                  </button>
+                                </div>
+                              </div>
+                            ) : null}
+                            {field.alternativeValues?.some((value) => isScalarValue(value)) ? (
+                              <div className="field-guidance">
+                                <div className="small muted">Alternatives</div>
+                                <div className="field-guidance-actions">
+                                  {field.alternativeValues
+                                    .filter((value) => isScalarValue(value))
+                                    .map((value) => {
+                                      const key = `${field.path}:${JSON.stringify(value)}`;
+                                      return (
+                                        <button
+                                          key={key}
+                                          type="button"
+                                          className="secondary field-guidance-chip"
+                                          onClick={() =>
+                                            onFieldValueChange(
+                                              field,
+                                              cloneSuggestedValue(value)
+                                            )
+                                          }
+                                        >
+                                          {formatInlineSuggestion(value)}
+                                        </button>
+                                      );
+                                    })}
+                                </div>
+                              </div>
+                            ) : null}
                             {field.aiHint ? <div className="hint">AI: {field.aiHint}</div> : null}
                           </div>
                         ))}
@@ -807,9 +981,29 @@ export function MainApp(): React.JSX.Element {
 
             <div className="card card-fill preview-card">
               <h2>Generated Preview</h2>
-              <div className="small muted">Overrides (changed keys only)</div>
+              <div className="preview-output-header">
+                <div className="small muted">Overrides (changed keys only)</div>
+                <button
+                  type="button"
+                  className="secondary preview-copy-button"
+                  onClick={() =>
+                    void copyText("overrides", generated?.overridesYaml || liveOverridesYaml)
+                  }
+                >
+                  {copyState === "overrides" ? "Copied Overrides YAML" : "Copy Overrides YAML"}
+                </button>
+              </div>
               <textarea className="preview-output" readOnly value={liveOverridesYaml} />
-              <div className="small muted">Merged values</div>
+              <div className="preview-output-header">
+                <div className="small muted">Merged values</div>
+                <button
+                  type="button"
+                  className="secondary preview-copy-button"
+                  onClick={() => void copyText("merged", generated?.mergedYaml || liveMergedYaml)}
+                >
+                  {copyState === "merged" ? "Copied Merged YAML" : "Copy Merged YAML"}
+                </button>
+              </div>
               <textarea className="preview-output" readOnly value={liveMergedYaml} />
               <div
                 className={`status small ${
@@ -822,24 +1016,27 @@ export function MainApp(): React.JSX.Element {
                 {!overridesLint.ok ? ` ${overridesLint.message}` : ""}
                 {!mergedLint.ok ? ` ${mergedLint.message}` : ""}
               </div>
-              <div className="output-buttons">
-                <button
-                  className="secondary"
-                  onClick={() =>
-                    void copyYaml("overrides", generated?.overridesYaml || liveOverridesYaml)
-                  }
-                >
-                  {copyState === "overrides" ? "Copied Overrides YAML" : "Copy Overrides YAML"}
-                </button>
-                <button
-                  className="secondary"
-                  onClick={() =>
-                    void copyYaml("merged", generated?.mergedYaml || liveMergedYaml)
-                  }
-                >
-                  {copyState === "merged" ? "Copied Merged YAML" : "Copy Merged YAML"}
-                </button>
-              </div>
+              {helmCommands ? (
+                <div className="command-section">
+                  <div className="preview-output-header">
+                    <div className="small muted">
+                      Helm install with inline override values
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary preview-copy-button"
+                      onClick={() => void copyText("install", helmCommands.installCommand)}
+                    >
+                      {copyState === "install"
+                        ? "Copied Install Command"
+                        : "Copy Install Command"}
+                    </button>
+                  </div>
+                  <div className="command-block">
+                    <code>{helmCommands.installCommand}</code>
+                  </div>
+                </div>
+              ) : null}
               {copyNotice ? <div className="status small">{copyNotice}</div> : null}
               <div className="output-buttons">
                 <button

@@ -32,6 +32,23 @@ function compareParsedVersionsDesc(a: ParsedVersion, b: ParsedVersion): number {
   return a.raw.localeCompare(b.raw);
 }
 
+function compareVersionsDesc(left: string, right: string): number {
+  const parsedLeft = parseSemver(left);
+  const parsedRight = parseSemver(right);
+
+  if (parsedLeft && parsedRight) {
+    return compareParsedVersionsDesc(parsedLeft, parsedRight);
+  }
+
+  if (parsedLeft) return -1;
+  if (parsedRight) return 1;
+  return right.localeCompare(left);
+}
+
+export function sortChartVersions(availableVersions: string[]): string[] {
+  return [...availableVersions].sort(compareVersionsDesc);
+}
+
 export function chooseDefaultChartVersion(
   availableVersions: string[],
   latestVersion?: string
@@ -40,18 +57,10 @@ export function chooseDefaultChartVersion(
     return latestVersion ?? "";
   }
 
-  const stableCandidates = availableVersions
-    .map(parseSemver)
-    .filter((parsed): parsed is ParsedVersion => Boolean(parsed && !parsed.prerelease));
-
-  if (stableCandidates.length > 0) {
-    stableCandidates.sort(compareParsedVersionsDesc);
-    return stableCandidates[0].raw;
-  }
-
   if (latestVersion && availableVersions.includes(latestVersion)) {
     return latestVersion;
   }
 
-  return availableVersions[0];
+  const sortedVersions = sortChartVersions(availableVersions);
+  return sortedVersions[0] ?? availableVersions[0];
 }
